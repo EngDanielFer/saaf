@@ -8,6 +8,7 @@
 # =============================================================
 
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 import os
 import signal
@@ -22,7 +23,9 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)-8s %(name)s — %(message)s",
     handlers=[
-        logging.FileHandler(LOG_DIR / "scheduler.log", encoding="utf-8"),
+        RotatingFileHandler(
+            LOG_DIR / "scheduler.log", maxBytes=10_000_000, backupCount=5, encoding="utf-8"
+        ),
         logging.StreamHandler(sys.stdout),
     ],
 )

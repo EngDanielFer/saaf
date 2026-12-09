@@ -46,6 +46,9 @@ def get_conn():
     conn.row_factory = sqlite3.Row  # Acceso a columnas por nombre
     conn.execute("PRAGMA journal_mode=WAL")  # Escrituras concurrentes seguras
     conn.execute("PRAGMA foreign_keys=ON")  # Integridad referencial activa
+    # Ordenamientos/JOIN temporales en RAM y no en /tmp: si /tmp se llena, las
+    # consultas de LECTURA (ORDER BY) fallaban con "database or disk is full".
+    conn.execute("PRAGMA temp_store=MEMORY")
     try:
         yield conn
         conn.commit()

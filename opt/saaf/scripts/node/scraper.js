@@ -8,6 +8,8 @@
 import puppeteer from "puppeteer";
 import { execSync } from "child_process";
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import dns from "dns/promises";
 import net from 'net';
 import http from 'http';
@@ -332,15 +334,65 @@ function getChromiumPath() {
     };
     let browser = null;
 
+    // Perfil de Chromium explicito. orchestrator.py lo crea en data/chrome_tmp y
+    // lo pasa por SAAF_CHROME_PROFILE; si se ejecuta a mano, se crea aqui.
+    // Sin esto Puppeteer crea /tmp/puppeteer_dev_chrome_profile-XXXX y, si el
+    // proceso muere antes de browser.close(), el perfil queda en disco.
+    const profileDir = process.env.SAAF_CHROME_PROFILE
+        || fs.mkdtempSync(path.join(os.tmpdir(), 'saaf-chrome-'));
+
+    const removeProfile = () => {
+        try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 3 }); } catch (e) { }
+    };
+    // Cierre que nunca se queda colgado: espera 5 s a browser.close() y si no, SIGKILL.
+    const closeBrowser = async () => {
+        if (!browser) return;
+        const b = browser;
+        browser = null;
+        const proc = b.process();
+        try {
+            await Promise.race([b.close(), new Promise(r => setTimeout(r, 5000))]);
+        } catch (e) { }
+        try { if (proc && proc.exitCode === null) proc.kill('SIGKILL'); } catch (e) { }
+    };
+
+    // Limite interno (menor que el timeout de orchestrator.py) para terminar
+    // limpio en vez de ser matado desde Python.
+    const HARD_LIMIT_MS = parseInt(process.env.SAAF_SCRAPER_INNER_TIMEOUT_MS || '45000', 10);
+    const watchdog = setTimeout(async () => {
+        log.warn(`Limite interno de ${HARD_LIMIT_MS} ms alcanzado, cerrando Chromium`);
+        await closeBrowser();
+        removeProfile();
+        const timeoutResult = {
+            html: null, url: rawUrl, status_code: null,
+            error: `Timeout interno del scraper (${HARD_LIMIT_MS} ms)`,
+            redirect_url: null, response_time_ms: null
+        };
+        process.stdout.write(Buffer.from(JSON.stringify(timeoutResult), 'utf-8'), () => {
+            process.exit(1);
+        });
+    }, HARD_LIMIT_MS);
+    for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+        process.once(sig, async () => { await closeBrowser(); removeProfile(); process.exit(1); });
+    }
+
     try {
         const chromiumPath = getChromiumPath();
         const launchOptions = {
             headless: true,
+            userDataDir: profileDir,
             args: [
                 '--no-sandbox',
                 '--disable-dev-shm-usage',
                 '--disable-logging',
-                '--log-level=3'
+                '--log-level=3',
+                // Menos escritura en disco por cada pagina
+                '--disk-cache-size=1',
+                '--media-cache-size=1',
+                '--disable-breakpad',
+                '--disable-crash-reporter',
+                '--no-first-run',
+                '--disable-component-update'
             ],
             dumpio: false
         };
@@ -372,7 +424,7 @@ function getChromiumPath() {
 
         let finalPageUrl = page.url();
         // Proteccion contra about:blank u otros esquemas no HTTP/HTTPS
-        if (finalPageUrl && !finalPageUrl.startsWith('http://') && finalPageUrl.startsWith('https://')) {
+        if (finalPageUrl && !finalPageUrl.startsWith('http://') && !finalPageUrl.startsWith('https://')) {
             log.warn(`URL final no es HTTP/HTTPS: ${finalPageUrl}, se reemplaza por ${finalUrl}`);
             finalPageUrl = finalUrl;
         }
@@ -395,12 +447,12 @@ function getChromiumPath() {
             }
         }
 
-        await browser.close();
     } catch (err) {
         result.error = err.message;
-        if (browser) {
-            try { await browser.close() } catch (e) { }
-        }
+    } finally {
+        clearTimeout(watchdog);
+        await closeBrowser();
+        removeProfile();
     }
 
     const output = JSON.stringify(result);

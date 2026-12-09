@@ -11,6 +11,7 @@ import sys
 import hashlib
 import hmac
 import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import streamlit as st
 
@@ -32,7 +33,9 @@ if not logging.getLogger().handlers:
         level=logging.INFO,
         format="%(asctime)s %(levelname)-8s %(name)s — %(message)s",
         handlers=[
-            logging.FileHandler(LOG_DIR / "app.log", encoding="utf-8"),
+            RotatingFileHandler(
+                LOG_DIR / "app.log", maxBytes=10_000_000, backupCount=5, encoding="utf-8"
+            ),
             logging.StreamHandler(sys.stdout),
         ],
     )

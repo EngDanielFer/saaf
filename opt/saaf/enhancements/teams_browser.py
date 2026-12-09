@@ -23,6 +23,8 @@ import contextlib
 import json
 import os
 import re
+import shutil
+import sys
 import threading
 import time
 import uuid
@@ -76,6 +78,7 @@ NO_TARGET = "NO_TARGET"
 TARGET_NOT_FOUND = "TARGET_NOT_FOUND"
 WRONG_CHAT = "WRONG_CHAT"
 COMPOSER_NOT_FOUND = "COMPOSER_NOT_FOUND"
+TB_VERSION = "2026-12-08b"
 NOT_DELIVERED = "NOT_DELIVERED"
 NETWORK = "NETWORK"
 BUSY = "BUSY"
@@ -256,19 +259,34 @@ def _clear_stale_chromium_locks():
                 p.unlink()
 
 
+_PW_IMPORT_ERROR = ""
+
+
 def _import_playwright():
+    global _PW_IMPORT_ERROR
     try:
+        import importlib
+        importlib.invalidate_caches()  # por si se instalo con el proceso (Streamlit/scheduler) ya corriendo
         from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout, Error as PWError
+        _PW_IMPORT_ERROR = ""
         return sync_playwright, PWTimeout, PWError
-    except Exception:
+    except Exception as e:  # noqa
+        _PW_IMPORT_ERROR = f"{e.__class__.__name__}: {str(e)[:200]}"
+        log.warning("No se pudo importar Playwright con %s -> %s", sys.executable, _PW_IMPORT_ERROR)
         return None, None, None
 
 
 def playwright_ready() -> tuple:
     sp, _, _ = _import_playwright()
     if not sp:
-        return False, ("Falta Playwright. Instala: venv/bin/pip install playwright  "
-                       "(usa el Chromium del sistema con SAAF_CHROMIUM_PATH o ejecuta: venv/bin/playwright install chromium).")
+        py = sys.executable or "python"
+        if _PW_IMPORT_ERROR.startswith(("ModuleNotFoundError", "ImportError: No module named")) \
+                and "playwright" in _PW_IMPORT_ERROR:
+            return False, (f"Falta Playwright en el Python que ejecuta SAAF ({py}). "
+                           f"Instala con: {py} -m pip install playwright  y luego reinicia el servicio. "
+                           f"[{_PW_IMPORT_ERROR}]")
+        return False, (f"Playwright está instalado pero no carga en {py}: {_PW_IMPORT_ERROR}. "
+                       f"Prueba: {py} -m pip install --force-reinstall playwright greenlet pyee")
     return True, ""
 
 
@@ -280,9 +298,50 @@ def _launch(pw, headless: bool):
     if CHROMIUM_PATH:
         kw["executable_path"] = CHROMIUM_PATH
     _say("Iniciando navegador " + ("(sin ventana)" if headless else "(con ventana)") + "…")
-    ctx = pw.chromium.launch_persistent_context(str(profile_dir()), **kw)
+    try:
+        ctx = pw.chromium.launch_persistent_context(str(profile_dir()), **kw)
+    except Exception as e:  # noqa
+        msg = str(e)
+        if "executable_path" in kw or not _missing_browser(msg):
+            raise
+        # El Chromium propio de Playwright no esta instalado (o no para esta version): usar el del sistema,
+        # el mismo que usa el scraper de Node (config/chromium.path).
+        alt = system_chromium()
+        if not alt:
+            raise RuntimeError("NO_BROWSER: Playwright buscó su Chromium en " + _missing_path(msg) +
+                               " y tampoco hay Chromium del sistema (config/chromium.path, chromium, chromium-browser, google-chrome).")
+        _say(f"Playwright no tiene su Chromium instalado; usando el del sistema: {alt}")
+        log.info("Teams: Chromium de Playwright ausente (%s); se usa %s", _missing_path(msg), alt)
+        kw["executable_path"] = alt
+        try:
+            ctx = pw.chromium.launch_persistent_context(str(profile_dir()), **kw)
+        except Exception as e2:  # noqa
+            raise RuntimeError(f"NO_BROWSER: tampoco arrancó el Chromium del sistema ({alt}): {str(e2).splitlines()[0][:200]}")
     restore_cookies(ctx)
     return ctx
+
+
+def _missing_browser(msg: str) -> bool:
+    m = (msg or "").lower()
+    return "executable doesn't exist" in m or ("executable" in m and "exist" in m) or "playwright install" in m
+
+
+def _missing_path(msg: str) -> str:
+    m = re.search(r"Executable doesn't exist at (\S+)", msg or "")
+    return m.group(1) if m else (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "~/.cache/ms-playwright")
+
+
+def system_chromium() -> str:
+    """Ruta de un Chromium/Chrome del sistema, o ''."""
+    cands = []
+    with contextlib.suppress(Exception):
+        cands.append((BASE_DIR / "config" / "chromium.path").read_text(encoding="utf-8").strip())
+    cands += [shutil.which(n) or "" for n in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable")]
+    cands += ["/snap/bin/chromium", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
 
 
 # Microsoft guarda parte de la sesion en cookies «de sesion» (sin fecha de caducidad), que Chromium
@@ -590,8 +649,26 @@ def _proof(page, marker: str) -> str:
 _MSG_POST = re.compile(r"/conversations/[^/]+/messages(?:[/?]|$)", re.I)
 
 
-def _watch_network(page) -> dict:
-    net = {"ok": [], "bad": [], "posts": [], "failed": 0, "errors": [], "ws": []}
+def _body_has(req, marker: str):
+    """True/False si el cuerpo del POST contiene el marcador; None si no se pudo leer."""
+    try:
+        data = req.post_data
+    except Exception:
+        try:
+            raw = req.post_data_buffer
+            data = raw.decode("utf-8", "ignore") if raw else None
+        except Exception:
+            data = None
+    if data is None:
+        return None
+    return marker in data
+
+
+def _watch_network(page, marker: str = "") -> dict:
+    # ok/bad: POST de mensaje que lleva NUESTRO marcador (confirmacion real del servidor).
+    # Teams tambien publica en .../messages avisos de control («escribiendo…»); esos se ignoran.
+    # ok_unknown: 2xx a .../messages cuyo cuerpo no se pudo leer (se verifica luego en pantalla).
+    net = {"ok": [], "bad": [], "ok_unknown": [], "control": 0, "posts": [], "failed": 0, "errors": [], "ws": []}
     noise = ("browser.events.data.microsoft.com", "OneCollector", "events.data", "clarity.ms")
 
     def short(url):
@@ -607,8 +684,19 @@ def _watch_network(page) -> dict:
             u = urlparse(r.url)
             net["posts"].append(f"{u.hostname}{u.path[:70]} → {r.status}")
             if _MSG_POST.search(r.url):
-                (net["ok"] if 200 <= r.status < 300 else net["bad"]).append(r.status)
-                _say(f"Teams respondió HTTP {r.status} al envío del mensaje")
+                has = _body_has(r.request, marker) if marker else None
+                good = 200 <= r.status < 300
+                if has is False:
+                    net["control"] += 1          # aviso de «escribiendo…» u otro mensaje de control
+                    return
+                if has is None:
+                    if good:
+                        net["ok_unknown"].append(time.time())
+                    else:
+                        net["bad"].append(r.status)
+                    return
+                (net["ok"] if good else net["bad"]).append(r.status)
+                _say(f"Teams respondió HTTP {r.status} al envío del mensaje (ref. {marker})")
         except Exception:
             pass
 
@@ -616,7 +704,7 @@ def _watch_network(page) -> dict:
         try:
             if not any(n in req.url for n in noise):
                 net["errors"].append(f"{req.method} {short(req.url)} → falló: {req.failure}")
-            if req.method == "POST" and _MSG_POST.search(req.url):
+            if req.method == "POST" and _MSG_POST.search(req.url) and _body_has(req, marker) is not False:
                 net["failed"] += 1
                 _say(f"Falló la petición de envío: {req.failure}")
         except Exception:
@@ -656,13 +744,15 @@ def _send_once(pw, chat_url, chat_name, lines, marker, headless, creds=None) -> 
         if marker not in _composer_text(page):
             return {"ok": False, "verified": False, "code": ERROR, "error": "El texto no quedó escrito en el cuadro de mensaje.",
                     "proof": _proof(page, "fail-" + marker)}
-        net = _watch_network(page)
+        net = _watch_network(page, marker)
         _submit(page)
         _say(f"Esperando la confirmación de Teams (máx. {int(VERIFY_TIMEOUT_S)} s)…")
         end = time.time() + VERIFY_TIMEOUT_S
         while time.time() < end and not net["ok"] and not net["bad"] and not net["failed"]:
+            if net["ok_unknown"] and time.time() - net["ok_unknown"][0] > 5:
+                break  # 2xx sin cuerpo legible: se comprueba en pantalla
             page.wait_for_timeout(500)  # (no time.sleep: Playwright solo procesa eventos de red dentro de sus llamadas)
-        if net["bad"] or net["failed"] or not net["ok"]:
+        if net["bad"] or net["failed"] or not (net["ok"] or net["ok_unknown"]):
             if net["bad"]:
                 why = f"Teams rechazó el envío (HTTP {net['bad'][-1]}). Revisa que la cuenta pueda escribir en este chat/reunión."
             elif net["failed"]:
@@ -674,21 +764,40 @@ def _send_once(pw, chat_url, chat_name, lines, marker, headless, creds=None) -> 
             _say("Errores de red durante la carga/envío: " + ("; ".join(list(dict.fromkeys(net["errors"]))[:8]) or "ninguno"))
             _say("WebSockets (conexión en tiempo real de Teams): " + ("; ".join(net["ws"][:6]) or "NINGUNO abierto"))
             return {"ok": False, "verified": False, "code": NOT_DELIVERED, "error": why, "proof": _proof(page, "fail-" + marker)}
-        _say("Teams confirmó la recepción (HTTP 2xx). Comprobando que se ve en el chat…")
-        state = _wait_delivered(page, marker, VERIFY_TIMEOUT_S)
-        if state == "delivered":
-            # Segunda comprobacion: recargar y confirmar que el mensaje esta en el servidor, no solo en pantalla.
-            _say("Apareció. Recargando la página para confirmar que quedó guardado en Teams…")
+
+        server_ok = bool(net["ok"])  # el servidor guardo un mensaje que contiene NUESTRA referencia
+        if server_ok:
+            _say("Teams confirmó que guardó el mensaje (HTTP 2xx con la referencia). Buscándolo en el chat…")
+        else:
+            _say("Teams respondió 2xx pero no se pudo leer el envío; se comprueba en el chat…")
+        state = _wait_delivered(page, marker, min(VERIFY_TIMEOUT_S, 20) if server_ok else VERIFY_TIMEOUT_S)
+        if state == "absent" and not server_ok:
+            # Sin confirmacion del servidor: recargar una vez por si la lista de mensajes no se refresco
+            _say("No se ve todavía. Recargando el chat…")
             page.reload(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
             if _wait_ready(page, NAV_TIMEOUT_MS) == "ready":
                 state = _wait_delivered(page, marker, VERIFY_TIMEOUT_S)
-        if state == "delivered":
+
+        if state == "failed" and not server_ok:
+            return {"ok": False, "verified": False, "code": NOT_DELIVERED, "error": "Teams mostró el mensaje como no enviado.",
+                    "proof": _proof(page, "fail-" + marker)}
+        if state == "delivered" or server_ok:
             save_cookies(ctx)
-            return {"ok": True, "verified": True, "code": OK, "error": "", "marker": marker, "proof": _proof(page, marker),
-                    "chat": _title_text(page)[:120]}
-        why = ("Teams mostró el mensaje como no enviado." if state == "failed"
-               else "El mensaje no apareció en el chat después de enviarlo.")
-        return {"ok": False, "verified": False, "code": NOT_DELIVERED, "error": why, "proof": _proof(page, "fail-" + marker)}
+            if state == "delivered":
+                how, proof = "confirmado por el servidor de Teams y visible en el chat", _proof(page, marker)
+            else:
+                # Entregado (lo dice el servidor), pero la interfaz no lo mostro: se guarda HTML para revisar selectores
+                how, proof = "confirmado por el servidor de Teams (no se localizó en pantalla)", _proof(page, "fail-ui-" + marker)
+                log.info("Teams: ref %s confirmada por el servidor pero no localizada en la interfaz (evidencia: %s)", marker, proof)
+            _say("✔ " + how[0].upper() + how[1:] + ".")
+            return {"ok": True, "verified": True, "code": OK, "error": "", "marker": marker, "proof": proof,
+                    "how": how, "chat": _title_text(page)[:120]}
+        diag = (f"v{TB_VERSION}; POST 2xx sin cuerpo legible={len(net['ok_unknown'])}, control={net['control']}; "
+                f"POST vistos: {'; '.join(net['posts'][-4:]) or 'ninguno'}")
+        log.warning("Teams: ref %s no localizada. %s", marker, diag)
+        return {"ok": False, "verified": False, "code": NOT_DELIVERED,
+                "error": "El mensaje no apareció en el chat después de enviarlo. [" + diag + "]",
+                "proof": _proof(page, "fail-" + marker)}
     finally:
         with contextlib.suppress(Exception):
             ctx.close()
@@ -702,6 +811,7 @@ def send_message(chat_url: str, chat_name: str, lines, marker: str = None, headl
     """
     marker = marker or new_marker()
     _tl.cb, _tl.t0 = progress, time.time()
+    _say(f"Verificador de Teams v{TB_VERSION} — Python: {sys.executable}")
     set_profile(profile)
     headless = HEADLESS if headless is None else headless
     base = {"ok": False, "verified": False, "marker": marker, "proof": "", "attempts": 0}
@@ -729,11 +839,16 @@ def send_message(chat_url: str, chat_name: str, lines, marker: str = None, headl
                     res = _send_once(pw, chat_url, chat_name, body, marker, headless, creds)
             except PWTimeout:
                 res = {**base, "code": NETWORK, "error": "Teams tardó demasiado en responder."}
+            except RuntimeError as e:
+                if str(e).startswith("NO_BROWSER:"):
+                    return {**base, "attempts": attempt, "code": NO_BROWSER, "error": str(e)[len("NO_BROWSER:"):].strip()}
+                res = {**base, "code": ERROR, "error": f"RuntimeError: {str(e)[:150]}"}
             except PWError as e:
                 msg = str(e)
-                if "Executable doesn't exist" in msg or "executable" in msg.lower() and "exist" in msg.lower():
+                if _missing_browser(msg):
                     return {**base, "attempts": attempt, "code": NO_BROWSER,
-                            "error": "No se encontró Chromium para Playwright (define SAAF_CHROMIUM_PATH o ejecuta playwright install chromium)."}
+                            "error": f"No se encontró Chromium en {CHROMIUM_PATH or _missing_path(msg)} "
+                                     "(revisa SAAF_CHROMIUM_PATH en saaf.env o ejecuta playwright install chromium)."}
                 if "ERR_" in msg or "net::" in msg:
                     res = {**base, "code": NETWORK, "error": "Sin conexión con Teams (" + msg.split("net::")[-1][:40] + ")."}
                 else:
