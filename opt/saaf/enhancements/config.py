@@ -316,6 +316,27 @@ def clear_wp_password(site_id):
     delete_secret(_wp_key(site_id))
 
 
+# Clave opcional de un plugin propio del sitio (cabecera X-SEO-Agent-Key)
+def _wp_agent_key(site_id):
+    return f"wp_agent_key:{site_id}"
+
+
+def set_wp_agent_key(site_id, value):
+    set_secret(_wp_agent_key(site_id), value)
+
+
+def get_wp_agent_key(site_id):
+    return get_secret(_wp_agent_key(site_id))
+
+
+def has_wp_agent_key(site_id) -> bool:
+    return has_secret(_wp_agent_key(site_id))
+
+
+def clear_wp_agent_key(site_id):
+    delete_secret(_wp_agent_key(site_id))
+
+
 # ------------------------------------------------------------------
 # Teams: chat/cuenta efectivos y credenciales
 # ------------------------------------------------------------------

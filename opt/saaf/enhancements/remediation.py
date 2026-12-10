@@ -74,10 +74,11 @@ def get_client(site_id: int, cfg: dict = None):
     cfg = cfg or cfgmod.get_site_config(site_id)
     w = cfg["wp"]
     pw = cfgmod.get_wp_password(site_id)
-    if not (w["enabled"] and w["base_url"] and w["username"] and pw):
+    key = cfgmod.get_wp_agent_key(site_id)
+    if not (w["enabled"] and w["base_url"] and ((w["username"] and pw) or key)):
         return None
     try:
-        return WPClient(w["base_url"], w["username"], pw)
+        return WPClient(w["base_url"], w["username"] if pw else "", pw if w["username"] else "", agent_key=key)
     except WPError:
         return None
 
@@ -140,8 +141,10 @@ def run_action(client: WPClient, site_url: str, action: str, target_url: str,
             return out
         post = client.resolve(target_url, hint_id)
         if not post:
-            out["message"] = ("No se encontró contenido de WordPress cuyo enlace coincida exactamente con "
-                              "esta URL (¿no es una página/entrada, o está en el tema/plugin?). Requiere intervención manual.")
+            out["message"] = ("Conexión con WordPress correcta, pero ninguna página/entrada tiene como enlace "
+                              f"exactamente {target_url} (puede ser un archivo de categoría/etiqueta, o una página "
+                              "generada por el tema, un plugin o código malicioso fuera de la base de datos). "
+                              "Requiere intervención manual.")
             return out
         out.update(wp_id=post["id"], rest_base=post["rest_base"], prev_status=post.get("status"))
         if post.get("status") == "trash":
@@ -216,7 +219,7 @@ def run_action(client: WPClient, site_url: str, action: str, target_url: str,
         out["message"] = f"Acción desconocida: {action}"
         return out
     except WPError as e:
-        out["message"] = f"WordPress respondió con error: {e}"[:300]
+        out["message"] = f"WordPress respondió con error: {e}"[:450]
         return out
 
 
@@ -383,7 +386,8 @@ def authorize(rem_id: int, user: str = "dashboard") -> dict:
         return {"ok": False, "message": "La campaña ya no existe."}
     client = get_client(r["site_id"])
     if not client:
-        return {"ok": False, "message": "WordPress no está configurado para esta campaña."}
+        return {"ok": False, "message": "WordPress no está configurado para esta campaña (revisa que esté habilitado "
+                                        "y que tenga usuario + contraseña de aplicación guardados)."}
     res = run_action(client, site["url"], r["action"], r["target_url"], r["resource_url"] or "", None, dry_run=False)
     with get_conn() as conn:
         conn.execute(

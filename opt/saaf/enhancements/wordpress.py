@@ -17,7 +17,7 @@ import os
 import re
 import time
 from collections import Counter
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import requests
 
@@ -29,6 +29,14 @@ UA = "SAAF-Bot/1.0 (+security audit remediation)"
 SKIP_TYPES = {"attachment", "nav_menu_item", "wp_block", "wp_template", "wp_template_part",
               "wp_navigation", "wp_global_styles", "wp_font_family", "wp_font_face"}
 MAX_CONTENT_BYTES = 400_000
+AGENT_KEY_HEADER = "X-SEO-Agent-Key"
+_APP_PW_RE = re.compile(r"^[A-Za-z0-9]{24}$")
+
+
+def looks_like_app_password(value: str) -> bool:
+    """Las contrasenas de aplicacion de WordPress son 24 letras/numeros (se muestran en 6 grupos de 4).
+    Una contrasena con simbolos ($, *, #...) es la de ACCESO del usuario, que la API REST rechaza."""
+    return bool(_APP_PW_RE.match((value or "").replace(" ", "")))
 
 
 class WPError(Exception):
@@ -45,7 +53,8 @@ def _same_site(a: str, b: str) -> bool:
 def _same_page(a: str, b: str) -> bool:
     ha, pa, _ = split_url(a)
     hb, pb, _ = split_url(b)
-    return ha == hb and pa.rstrip("/") == pb.rstrip("/")
+    # unquote: el crawler puede guardar /a%c3%b1o/ y WordPress devolver /año/ (o al reves)
+    return ha == hb and unquote(pa).rstrip("/") == unquote(pb).rstrip("/")
 
 
 def is_front_page(site_url: str, page_url: str) -> bool:
@@ -53,7 +62,7 @@ def is_front_page(site_url: str, page_url: str) -> bool:
 
 
 class WPClient:
-    def __init__(self, base_url, username, app_password, timeout=TIMEOUT, session=None):
+    def __init__(self, base_url, username, app_password, timeout=TIMEOUT, session=None, agent_key=None):
         base_url = (base_url or "").strip().rstrip("/")
         if not base_url.startswith(("http://", "https://")):
             raise WPError("La URL de WordPress debe comenzar con http:// o https://")
@@ -62,7 +71,13 @@ class WPClient:
         self.s = session or requests.Session()
         self.s.headers.update({"User-Agent": UA, "Accept": "application/json"})
         # Las contrasenas de aplicacion se muestran con espacios; WordPress las acepta con o sin ellos.
-        self.s.auth = (username, (app_password or "").replace(" ", ""))
+        if username and app_password:
+            self.s.auth = (username.strip(), app_password.replace(" ", "").strip())
+        # Clave opcional para un plugin propio del sitio que autentica por cabecera.
+        if agent_key:
+            self.s.headers[AGENT_KEY_HEADER] = agent_key.strip()
+        if not (self.s.auth or agent_key):
+            raise WPError("Faltan credenciales: usuario + contraseña de aplicación, o clave del agente.")
         self._types = None
 
     # ---------------------------------------------------------- bajo nivel
@@ -107,6 +122,27 @@ class WPClient:
         except ValueError:
             return f"{default} (HTTP {r.status_code})"
 
+    @staticmethod
+    def _raise_if_auth(r):
+        """Un 401/403 (o el 400 que da status=any sin sesion) NO es «no encontrado»: es un problema de
+        credenciales. Antes se ignoraba y la autorizacion terminaba en «No se encontró contenido…»."""
+        code = ""
+        try:
+            d = r.json()
+            code = d.get("code", "") if isinstance(d, dict) else ""
+        except ValueError:
+            pass
+        if r.status_code in (401, 403) or code in ("rest_forbidden_context", "rest_forbidden",
+                                                    "rest_cannot_view", "incorrect_password",
+                                                    "invalid_username", "rest_not_logged_in") or \
+                (r.status_code == 400 and code == "rest_invalid_param" and "status" in r.text):
+            raise WPError(
+                "WordPress rechazó las credenciales del bot (" + (code or f"HTTP {r.status_code}") + "). "
+                "Usa el usuario DUEÑO de la contraseña de aplicación y esa contraseña de aplicación "
+                "(24 caracteres), no la contraseña de acceso. Pulsa «Probar conexión» en Campañas → WordPress.",
+                r.status_code,
+            )
+
     # ---------------------------------------------------------- prueba de conexion
     def test(self) -> dict:
         steps = []
@@ -127,8 +163,14 @@ class WPClient:
             r = self._call("GET", "/wp/v2/users/me", params={"context": "edit"})
             if r.status_code in (401, 403):
                 steps.append(("Credenciales", False, self._err(r, "rechazadas")))
-                out["message"] = ("Credenciales rechazadas. Verifica el usuario y la contraseña de "
-                                  "aplicación (y que el sitio use HTTPS).")
+                msg = ("Credenciales rechazadas. La contraseña de aplicación pertenece a UN usuario concreto: "
+                       "usa ese mismo usuario. Verifica también que el sitio use HTTPS y que ningún plugin de "
+                       "seguridad bloquee las contraseñas de aplicación o la API REST.")
+                pw = (self.s.auth or ("", ""))[1]
+                if pw and not looks_like_app_password(pw):
+                    msg += (" ⚠️ La contraseña guardada NO tiene formato de contraseña de aplicación "
+                            "(24 letras/números): parece la contraseña de acceso, que la API rechaza.")
+                out["message"] = msg
                 return out
             if r.status_code != 200:
                 steps.append(("Credenciales", False, self._err(r, "error")))
@@ -181,8 +223,14 @@ class WPClient:
     def resolve(self, url: str, hint_id: int = None):
         """Busca el contenido cuyo enlace permanente ES `url`. dict o None."""
         if not _same_site(self.base, url):
-            return None
+            raise WPError(f"La URL del hallazgo ({url}) no es del mismo dominio que la URL de WordPress "
+                          f"configurada ({self.base}).")
         fields = "id,link,status,type,slug"
+        if not hint_id:
+            # Desde «Autorizar» no llega el ID: se lee de la pagina publica (shortlink ?p=ID / body postid-ID).
+            st, html = self.fetch_public(url)
+            if st == 200:
+                hint_id = extract_post_id(html[:60000])
         if hint_id:
             for rb in self.content_types():
                 r = self._call("GET", f"/wp/v2/{rb}/{int(hint_id)}",
@@ -191,6 +239,8 @@ class WPClient:
                     d = self._json(r)
                     if _same_page(d.get("link", ""), url):
                         return {**d, "rest_base": rb}
+                else:
+                    self._raise_if_auth(r)
         slug = [s for s in urlparse(url).path.split("/") if s][-1:] or [""]
         slug = slug[0]
         if not slug:
@@ -200,6 +250,7 @@ class WPClient:
                            params={"slug": slug, "status": "any", "context": "edit",
                                    "_fields": fields, "per_page": 20})
             if r.status_code != 200:
+                self._raise_if_auth(r)
                 continue
             for d in self._json(r):
                 if _same_page(d.get("link", ""), url):

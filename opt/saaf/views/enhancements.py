@@ -25,7 +25,7 @@ from enhancements import config as cfgmod  # noqa: E402
 from enhancements import alerts_sync, distribution, history, pipeline, remediation, reporting, teams_browser  # noqa: E402
 from enhancements import secrets_store, store  # noqa: E402
 from enhancements import schedule as sched  # noqa: E402
-from enhancements.wordpress import WPClient, WPError  # noqa: E402
+from enhancements.wordpress import WPClient, WPError, looks_like_app_password  # noqa: E402
 
 SEV_ICON = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🔵", "INFO": "⚪"}
 STATE_UI = {"limpio": ("🟢", "Sin hallazgos relevantes"),
@@ -617,6 +617,12 @@ def _tab_campaigns(sites):
             pw = st.text_input("Contraseña de aplicación", type="password",
                                placeholder="Guardada ✔ — deja vacío para conservarla" if has_pw else "xxxx xxxx xxxx xxxx xxxx xxxx")
             drop_pw = st.checkbox("Borrar la contraseña guardada") if has_pw else False
+            has_key = cfgmod.has_wp_agent_key(sid)
+            akey = st.text_input("Clave del agente (opcional, cabecera X-SEO-Agent-Key)", type="password",
+                                 placeholder="Guardada ✔ — deja vacío para conservarla" if has_key else "solo si el sitio tiene ese plugin",
+                                 help="Se envía en la cabecera X-SEO-Agent-Key además del usuario/contraseña. Solo sirve si "
+                                      "un plugin del sitio la valida para la API REST; «Probar conexión» lo confirma.")
+            drop_key = st.checkbox("Borrar la clave del agente guardada") if has_key else False
             st.markdown("**Qué puede hacer el bot**")
             allowed = st.multiselect("Acciones permitidas", list(cfgmod.ACTIONS), default=wc["allowed_actions"],
                                      format_func=lambda a: cfgmod.ACTIONS[a]["label"] + (" (siempre pide autorización)" if cfgmod.ACTIONS[a]["sensitive"] else ""))
@@ -627,9 +633,16 @@ def _tab_campaigns(sites):
                 if url.strip() and not url.strip().lower().startswith("https://"):
                     st.warning("La URL no usa HTTPS: las credenciales viajarían sin cifrar.")
                 if pw.strip():
+                    if not looks_like_app_password(pw):
+                        st.warning("Eso no parece una contraseña de aplicación (24 letras/números, en grupos de 4). "
+                                   "La contraseña de acceso de WordPress NO funciona con la API REST.")
                     cfgmod.set_wp_password(sid, pw.strip())
                 elif drop_pw:
                     cfgmod.clear_wp_password(sid)
+                if akey.strip():
+                    cfgmod.set_wp_agent_key(sid, akey.strip())
+                elif drop_key:
+                    cfgmod.clear_wp_agent_key(sid)
                 cfgmod.set_site_config(sid, {"wp": {"enabled": en, "base_url": url, "username": user,
                                                      "allowed_actions": allowed, "auto_fix": auto, "dry_run": dry}})
                 _flash("success", "Configuración de WordPress guardada.")
@@ -639,11 +652,13 @@ def _tab_campaigns(sites):
         if st.button("🔌 Probar conexión", key=f"enh_wptest_{sid}"):
             w = cfgmod.get_site_config(sid)["wp"]
             pwd = cfgmod.get_wp_password(sid)
-            if not (w["base_url"] and w["username"] and pwd):
+            akey = cfgmod.get_wp_agent_key(sid)
+            if not (w["base_url"] and ((w["username"] and pwd) or akey)):
                 st.error("Guarda primero la URL, el usuario y la contraseña de aplicación.")
             else:
                 try:
-                    res = WPClient(w["base_url"], w["username"], pwd).test()
+                    res = WPClient(w["base_url"], w["username"] if pwd else "", pwd if w["username"] else "",
+                                   agent_key=akey).test()
                     for name, ok, detail in res["steps"]:
                         st.write(("✅ " if ok else "❌ ") + f"{name}: {_esc(detail)}")
                     (st.success if res["ok"] else st.error)(_esc(res.get("message", "")))
